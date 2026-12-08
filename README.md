@@ -1,5 +1,7 @@
 # SqlReliabilityKit
 
+[![CI](https://github.com/deepeshd87/SqlReliabilityKit/actions/workflows/ci.yml/badge.svg)](https://github.com/deepeshd87/SqlReliabilityKit/actions/workflows/ci.yml)
+
 A free, open-source (MIT) PowerShell module for SQL Server **reliability engineering** — backup recoverability, restore-chain validation, and Query Store regression analysis, with disaster-recovery drift detection and backup anomaly detection planned. Built on top of [dbatools](https://dbatools.io).
 
 > Status: early / active development (v0.8.0). Feedback and issues welcome.
