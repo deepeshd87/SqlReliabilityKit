@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows PowerShell 5.1
+            shell: powershell
+          - name: PowerShell 7
+            shell: pwsh
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show PowerShell version
+        run: $PSVersionTable
+
+      - name: Install dbatools, Pester and PSScriptAnalyzer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          if ($PSVersionTable.PSEdition -eq 'Desktop') {
+              Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force | Out-Null
+          }
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module dbatools         -MinimumVersion 2.0.0 -Scope CurrentUser -Force
+          Install-Module Pester           -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          Get-Module dbatools, Pester, PSScriptAnalyzer -ListAvailable |
+              Sort-Object Name, Version -Descending |
+              Format-Table Name, Version, Path -AutoSize
+
+      - name: Validate module manifest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Test-ModuleManifest -Path ./SqlReliabilityKit.psd1
+          "Manifest OK: $($manifest.Name) $($manifest.Version)"
+
+          # The commands the module actually exports must match FunctionsToExport.
+          Import-Module ./SqlReliabilityKit.psd1 -Force
+          $declared = @((Import-PowerShellDataFile ./SqlReliabilityKit.psd1).FunctionsToExport) | Sort-Object
+          $exported = @((Get-Command -Module SqlReliabilityKit).Name) | Sort-Object
+          $diff = Compare-Object $declared $exported
+          if ($diff) {
+              $diff | Format-Table -AutoSize | Out-String | Write-Host
+              throw 'Exported commands do not match FunctionsToExport in the manifest.'
+          }
+          "Exports OK: $($exported -join ', ')"
+
+      - name: Run Pester tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module Pester -MinimumVersion 5.5.0
+          $config = New-PesterConfiguration
+          $config.Run.Path = './Tests'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          $config.TestResult.Enabled = $true
+          $config.TestResult.OutputFormat = 'NUnitXml'
+          $config.TestResult.OutputPath = './TestResults-${{ matrix.shell }}.xml'
+          Invoke-Pester -Configuration $config
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.shell }}
+          path: ./TestResults-${{ matrix.shell }}.xml
+          if-no-files-found: ignore
+
+      - name: Run PSScriptAnalyzer
+        if: matrix.shell == 'pwsh'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          if ($results) {
+              $results |
+                  Sort-Object Severity, ScriptName, Line |
+                  Format-Table Severity, RuleName, ScriptName, Line, Message -AutoSize -Wrap |
+                  Out-String -Width 220 | Write-Host
+          }
+          $errors = @($results | Where-Object Severity -eq 'Error')
+          $warnings = @($results | Where-Object Severity -eq 'Warning')
+          "PSScriptAnalyzer: $($errors.Count) error(s), $($warnings.Count) warning(s)"
+          if ($results) { throw 'PSScriptAnalyzer reported findings. Fix them or add a justified exclusion to PSScriptAnalyzerSettings.psd1.' }
