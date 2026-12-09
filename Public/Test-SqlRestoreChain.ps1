@@ -14,6 +14,18 @@ function Test-SqlRestoreChain {
         reports whether the chain is complete, where any gap is, and the current RPO gap
         (time since the last restorable backup).
 
+        The logical check walks the chain by LSN: the DIFFERENTIAL must be based on the most
+        recent FULL (differential_base_lsn = the FULL's checkpoint_lsn), and each LOG backup
+        must start where the previous one ended (first_lsn = previous last_lsn). Copy-only
+        backups are ignored, and history is matched on the database's family_guid, so renamed
+        databases keep their history and dropped-and-recreated databases do not inherit it.
+        It also reports when log backups cannot run because the log chain was reset (for
+        example by switching to SIMPLE recovery and back).
+
+        Limits of the logical check: it does not verify that the backup files still exist,
+        and on Availability Group databases backups taken on another replica are not visible
+        in this instance's msdb. Use -Physical for proof that the backups actually restore.
+
         With -Physical it goes further and actually restores the chain to a uniquely-named
         test database (RESTORE ... WITH NORECOVERY through the chain, then RECOVERY), runs
         DBCC CHECKDB, and drops the test database afterward - an auditable proof of
@@ -148,46 +160,74 @@ function Test-SqlRestoreChain {
             }
         }
 
-        # Pulls the current backup chain state per database from msdb.
-        # For each database we find: latest full, latest diff based on that full,
-        # latest log, recovery model, and the timestamp of the most recent restorable backup.
+        # Backup history per database, read from msdb.
+        # - History is matched on family_guid, which survives renames and restores but changes
+        #   when a database is dropped and recreated. If two databases on the instance share a
+        #   family_guid (for example a copy restored under another name), the name must match too.
+        # - Copy-only backups are excluded: they are not part of the regular restore chain.
+        # - Returns the most recent FULL backup and every DIFFERENTIAL and LOG backup after it
+        #   (one row per backup), so the chain can be walked by LSN. A database with no FULL
+        #   backup returns a single row with empty backup columns.
+        # - LSNs are cast to text because numeric(25,0) does not fit [long] or [double].
         $historySql = @"
-;WITH latest_full AS (
-    SELECT bs.database_name,
-           MAX(bs.backup_finish_date) AS last_full_date
-    FROM msdb.dbo.backupset bs
-    WHERE bs.type = 'D'   -- full
-    GROUP BY bs.database_name
+;WITH db AS (
+    SELECT d.name,
+           d.recovery_model_desc,
+           drs.family_guid,
+           CAST(drs.last_log_backup_lsn AS varchar(32))       AS last_log_backup_lsn,
+           COUNT(*) OVER (PARTITION BY drs.family_guid)        AS family_count
+    FROM sys.databases d
+    JOIN sys.database_recovery_status drs ON drs.database_id = d.database_id
+    WHERE d.database_id > 4                -- user databases only
+      AND d.state_desc = 'ONLINE'
+      AND d.source_database_id IS NULL     -- exclude snapshots
 ),
-latest_diff AS (
-    SELECT bs.database_name,
-           MAX(bs.backup_finish_date) AS last_diff_date
-    FROM msdb.dbo.backupset bs
-    WHERE bs.type = 'I'   -- differential
-    GROUP BY bs.database_name
+hist AS (
+    SELECT db.name AS db_name,
+           bs.type,
+           bs.backup_finish_date,
+           bs.first_lsn,
+           bs.last_lsn,
+           bs.checkpoint_lsn,
+           bs.differential_base_lsn
+    FROM db
+    JOIN msdb.dbo.backupset bs
+      ON bs.family_guid = db.family_guid
+     AND (db.family_count = 1 OR bs.database_name = db.name)
+     AND bs.is_copy_only = 0
+     AND bs.type IN ('D', 'I', 'L')
 ),
-latest_log AS (
-    SELECT bs.database_name,
-           MAX(bs.backup_finish_date) AS last_log_date
-    FROM msdb.dbo.backupset bs
-    WHERE bs.type = 'L'   -- log
-    GROUP BY bs.database_name
+base AS (
+    SELECT db.name,
+           f.first_lsn AS full_first_lsn
+    FROM db
+    OUTER APPLY (
+        SELECT TOP (1) h.first_lsn
+        FROM hist h
+        WHERE h.db_name = db.name AND h.type = 'D'
+        ORDER BY h.backup_finish_date DESC
+    ) f
 )
 SELECT
-    d.name                                   AS DatabaseName,
-    d.recovery_model_desc                    AS RecoveryModel,
-    lf.last_full_date                        AS LastFullDate,
-    ld.last_diff_date                        AS LastDiffDate,
-    ll.last_log_date                         AS LastLogDate,
-    GETDATE()                                AS ServerNow  -- same clock as msdb backup dates
-FROM sys.databases d
-LEFT JOIN latest_full lf ON lf.database_name = d.name
-LEFT JOIN latest_diff ld ON ld.database_name = d.name
-LEFT JOIN latest_log  ll ON ll.database_name = d.name
-WHERE d.database_id > 4          -- user databases only
-  AND d.state_desc = 'ONLINE'
-  AND d.source_database_id IS NULL   -- exclude snapshots
-ORDER BY d.name;
+    db.name                                     AS DatabaseName,
+    db.recovery_model_desc                      AS RecoveryModel,
+    db.last_log_backup_lsn                      AS NextLogBackupLsn,
+    (SELECT MAX(l.backup_finish_date)
+     FROM hist l
+     WHERE l.db_name = db.name AND l.type = 'L') AS LastLogEver,
+    h.type                                      AS BackupType,
+    h.backup_finish_date                        AS FinishDate,
+    CAST(h.first_lsn AS varchar(32))            AS FirstLsn,
+    CAST(h.last_lsn AS varchar(32))             AS LastLsn,
+    CAST(h.checkpoint_lsn AS varchar(32))       AS CheckpointLsn,
+    CAST(h.differential_base_lsn AS varchar(32)) AS DifferentialBaseLsn,
+    GETDATE()                                   AS ServerNow  -- same clock as msdb backup dates
+FROM db
+JOIN base ON base.name = db.name
+LEFT JOIN hist h
+       ON h.db_name = db.name
+      AND h.last_lsn >= base.full_first_lsn
+ORDER BY db.name, h.first_lsn, h.backup_finish_date;
 "@
     }
 
@@ -210,6 +250,7 @@ ORDER BY d.name;
             $qParams = @{
                 SqlInstance     = $server
                 Query           = $historySql
+                As              = 'PSObject'   # DBNull values become $null
                 EnableException = $true
             }
 
@@ -221,51 +262,36 @@ ORDER BY d.name;
                 if ($EnableException) { throw } else { Write-Warning $msg; continue }
             }
 
-            foreach ($row in $rows) {
-                $dbName = $row.DatabaseName
+            foreach ($group in @($rows | Group-Object -Property DatabaseName)) {
+                $dbName = $group.Name
+                $first  = $group.Group[0]
 
                 if ($Database -and $dbName -notin $Database) { continue }
                 if ($ExcludeDatabase -and $dbName -in $ExcludeDatabase) { continue }
 
-                $recovery = $row.RecoveryModel
-                $lastFull = $row.LastFullDate -as [datetime]
-                $lastDiff = $row.LastDiffDate -as [datetime]
-                $lastLog  = $row.LastLogDate  -as [datetime]
+                $recovery = $first.RecoveryModel
                 # msdb backup dates use the server's local time, so compare them with the
                 # server's clock rather than this machine's (which may be in another time zone).
-                $serverNow = $row.ServerNow -as [datetime]
+                $serverNow = $first.ServerNow -as [datetime]
                 if (-not $serverNow) { $serverNow = Get-Date }
 
+                # 1-2. Walk the restore chain by LSN: base FULL, matching DIFFERENTIAL, LOG chain.
+                $chainParams = @{
+                    Backup           = $group.Group
+                    RecoveryModel    = $recovery
+                    NextLogBackupLsn = $first.NextLogBackupLsn
+                    LastLogEver      = $first.LastLogEver
+                    ServerNow        = $serverNow
+                    MaxLogGapMinutes = $MaxLogGapMinutes
+                }
+                $chain = Resolve-SrkRestoreChain @chainParams
+
+                $lastFull       = $chain.LastFull
+                $lastDiff       = $chain.LastDiff
+                $lastLog        = $chain.LastLog
+                $lastRestorable = $chain.LastRestorable
                 $issues = [System.Collections.Generic.List[string]]::new()
-
-                # 1. Must have a base full backup.
-                if (-not $lastFull) {
-                    $issues.Add('No FULL backup found - chain has no base.')
-                }
-
-                # 2. The most recent restorable point depends on recovery model.
-                $lastRestorable = $lastFull
-                if ($lastDiff -and $lastFull -and $lastDiff -gt $lastFull) { $lastRestorable = $lastDiff }
-
-                if ($recovery -in @('FULL', 'BULK_LOGGED')) {
-                    if (-not $lastLog) {
-                        $issues.Add("Recovery model is $recovery but no LOG backup exists - point-in-time recovery is not possible.")
-                    }
-                    elseif ($lastFull -and $lastLog -lt $lastFull) {
-                        # Normal right after a full backup: the database is restorable to that
-                        # full (or a later diff) until the next log backup runs. Only report it
-                        # once the gap exceeds the expected log backup interval.
-                        $minutesSinceFull = (New-TimeSpan -Start $lastFull -End $serverNow).TotalMinutes
-                        if ($MaxLogGapMinutes -gt 0 -and $minutesSinceFull -gt $MaxLogGapMinutes) {
-                            $issues.Add("No LOG backup since the most recent FULL ($([math]::Round($minutesSinceFull)) minutes ago) - exceeds MaxLogGapMinutes $MaxLogGapMinutes.")
-                        }
-                    }
-                    else {
-                        if ($lastLog -and (-not $lastRestorable -or $lastLog -gt $lastRestorable)) {
-                            $lastRestorable = $lastLog
-                        }
-                    }
-                }
+                foreach ($issue in @($chain.Issues)) { if ($issue) { $issues.Add($issue) } }
 
                 # 3. RPO gap.
                 $rpoHours = $null
