@@ -118,7 +118,8 @@ Checks the **backup chain** for one or more databases. By default (logical mode)
 backup history from msdb, confirms that the expected backups are present and current for the
 database's recovery model, and reports the current **RPO gap** (time since the last
 restorable backup), flagging databases whose most recent backup is stale — without touching
-the data. Logical mode is a presence-and-currency check against backup history; it does not
+the data. Backup dates are compared with the SQL Server's own clock, so results are correct
+even when you run the command from a machine in another time zone. Logical mode is a presence-and-currency check against backup history; it does not
 by itself guarantee that every log interval will restore.
 
 With `-Physical`, it proves recoverability directly: it restores the chain to a temporary
@@ -132,6 +133,9 @@ Test-SqlRestoreChain -SqlInstance sql01 -Database Sales
 
 # Flag any user database whose last restorable backup is more than 4 hours old
 Test-SqlRestoreChain -SqlInstance sql01 -MaxRpoHours 4
+
+# Flag FULL/BULK_LOGGED databases with no log backup within 30 minutes after their last full
+Test-SqlRestoreChain -SqlInstance sql01 -MaxLogGapMinutes 30
 
 # Prove it: actually restore Sales to a test DB and run DBCC CHECKDB
 Test-SqlRestoreChain -SqlInstance sql01 -Database Sales -Physical
