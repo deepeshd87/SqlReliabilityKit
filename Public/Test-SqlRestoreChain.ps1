@@ -41,6 +41,14 @@ function Test-SqlRestoreChain {
         restorable backup) exceeds this value, even if the chain is otherwise complete.
         Default: 0 (no RPO threshold - completeness only).
 
+    .PARAMETER MaxLogGapMinutes
+        For FULL and BULK_LOGGED databases: if no LOG backup has finished since the most
+        recent FULL backup, the chain is marked NOT healthy once that FULL is older than this
+        many minutes. Set it a little above your log backup interval (for example 30 for
+        15-minute log backups) so the normal gap between a full and the next log backup is
+        not reported. Default: 0 (no threshold - a database is still restorable to its most
+        recent full, so this situation alone is not reported).
+
     .PARAMETER Physical
         Actually restore the chain to a temporary test database and run DBCC CHECKDB to
         prove recoverability. Without this switch, only a logical (msdb) check is performed.
@@ -72,6 +80,12 @@ function Test-SqlRestoreChain {
         is more than 4 hours old, or whose chain is broken.
 
     .EXAMPLE
+        PS C:\> Test-SqlRestoreChain -SqlInstance sql01 -MaxLogGapMinutes 30
+
+        Flags any FULL or BULK_LOGGED database that has had no LOG backup for more than 30
+        minutes after its most recent FULL backup.
+
+    .EXAMPLE
         PS C:\> Test-SqlRestoreChain -SqlInstance sql01 -Database Sales -Physical
 
         Actually restores the Sales chain to a temporary database, runs DBCC CHECKDB, reports
@@ -101,6 +115,9 @@ function Test-SqlRestoreChain {
 
         [ValidateRange(0, 100000)]
         [double]$MaxRpoHours = 0,
+
+        [ValidateRange(0, 1440000)]
+        [int]$MaxLogGapMinutes = 0,
 
         [switch]$Physical,
 
@@ -161,7 +178,8 @@ SELECT
     d.recovery_model_desc                    AS RecoveryModel,
     lf.last_full_date                        AS LastFullDate,
     ld.last_diff_date                        AS LastDiffDate,
-    ll.last_log_date                         AS LastLogDate
+    ll.last_log_date                         AS LastLogDate,
+    GETDATE()                                AS ServerNow  -- same clock as msdb backup dates
 FROM sys.databases d
 LEFT JOIN latest_full lf ON lf.database_name = d.name
 LEFT JOIN latest_diff ld ON ld.database_name = d.name
@@ -213,6 +231,10 @@ ORDER BY d.name;
                 $lastFull = $row.LastFullDate -as [datetime]
                 $lastDiff = $row.LastDiffDate -as [datetime]
                 $lastLog  = $row.LastLogDate  -as [datetime]
+                # msdb backup dates use the server's local time, so compare them with the
+                # server's clock rather than this machine's (which may be in another time zone).
+                $serverNow = $row.ServerNow -as [datetime]
+                if (-not $serverNow) { $serverNow = Get-Date }
 
                 $issues = [System.Collections.Generic.List[string]]::new()
 
@@ -230,7 +252,13 @@ ORDER BY d.name;
                         $issues.Add("Recovery model is $recovery but no LOG backup exists - point-in-time recovery is not possible.")
                     }
                     elseif ($lastFull -and $lastLog -lt $lastFull) {
-                        $issues.Add('Most recent LOG backup predates the most recent FULL - log chain does not cover the current full.')
+                        # Normal right after a full backup: the database is restorable to that
+                        # full (or a later diff) until the next log backup runs. Only report it
+                        # once the gap exceeds the expected log backup interval.
+                        $minutesSinceFull = (New-TimeSpan -Start $lastFull -End $serverNow).TotalMinutes
+                        if ($MaxLogGapMinutes -gt 0 -and $minutesSinceFull -gt $MaxLogGapMinutes) {
+                            $issues.Add("No LOG backup since the most recent FULL ($([math]::Round($minutesSinceFull)) minutes ago) - exceeds MaxLogGapMinutes $MaxLogGapMinutes.")
+                        }
                     }
                     else {
                         if ($lastLog -and (-not $lastRestorable -or $lastLog -gt $lastRestorable)) {
@@ -242,7 +270,7 @@ ORDER BY d.name;
                 # 3. RPO gap.
                 $rpoHours = $null
                 if ($lastRestorable) {
-                    $rpoHours = [math]::Round((New-TimeSpan -Start $lastRestorable -End (Get-Date)).TotalHours, 2)
+                    $rpoHours = [math]::Round((New-TimeSpan -Start $lastRestorable -End $serverNow).TotalHours, 2)
                 }
 
                 if ($MaxRpoHours -gt 0 -and $null -ne $rpoHours -and $rpoHours -gt $MaxRpoHours) {
