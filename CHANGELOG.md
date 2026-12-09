@@ -17,6 +17,16 @@ project uses [Semantic Versioning](https://semver.org/).
 - This changelog. (#9)
 
 ### Fixed
+- `Test-SqlRestoreChain` (logical mode) now validates the restore chain by LSN instead of
+  comparing the latest backup dates: the differential must be based on the most recent full,
+  and each log backup must start where the previous one ended. A broken log chain is reported
+  with the LSN range that is missing and the last point the database can be restored to. (#1)
+- `Test-SqlRestoreChain` ignores copy-only backups and matches backup history on the
+  database's `family_guid` (with the name as a tiebreaker when two databases share it), so
+  renamed databases keep their history and dropped-and-recreated databases do not inherit
+  the old one. (#2)
+- `Test-SqlRestoreChain` reports when log backups cannot run because the log chain was reset,
+  for example by switching to SIMPLE recovery and back without a new full backup.
 - `Test-SqlRestoreChain` no longer reports a database as unhealthy in the normal period
   between a full backup and the next log backup; it is restorable to that full. (#5)
 - `Test-SqlRestoreChain` calculates the RPO gap with the SQL Server's clock instead of the
@@ -27,10 +37,9 @@ project uses [Semantic Versioning](https://semver.org/).
   to this file. (#9)
 
 ### Known issues
-- `Test-SqlRestoreChain` (logical mode) checks backup dates, not LSN continuity, so a broken
-  log chain can still be reported as healthy (#1). It matches history by database name and
-  counts copy-only backups (#2), and can report false positives on Availability Group
-  databases (#3).
+- `Test-SqlRestoreChain` (logical mode) does not check that backup files still exist (#2),
+  and on Availability Group databases it only sees backups taken on the instance it queries,
+  so it can report false positives there (#3).
 
 ## [0.8.0] - 2026-09-26
 

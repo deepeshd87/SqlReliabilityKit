@@ -119,8 +119,12 @@ backup history from msdb, confirms that the expected backups are present and cur
 database's recovery model, and reports the current **RPO gap** (time since the last
 restorable backup), flagging databases whose most recent backup is stale — without touching
 the data. Backup dates are compared with the SQL Server's own clock, so results are correct
-even when you run the command from a machine in another time zone. Logical mode is a presence-and-currency check against backup history; it does not
-by itself guarantee that every log interval will restore.
+even when you run the command from a machine in another time zone. Logical mode walks the restore chain by LSN: the differential must be based on the most
+recent full, and each log backup must start exactly where the previous one ended, so a
+missing log backup is reported along with the point the database can still be restored to.
+Copy-only backups are ignored, and history follows the database through renames but not
+into a dropped-and-recreated database. It does not check that the backup files still exist,
+and on Availability Group databases it only sees backups taken on the instance it queries.
 
 With `-Physical`, it proves recoverability directly: it restores the chain to a temporary
 test database, runs `DBCC CHECKDB`, reports pass/fail with duration, and drops the test copy.
