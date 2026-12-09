@@ -5,7 +5,7 @@
     Author            = 'Deepesh Dhake'
     CompanyName       = 'Deepesh Dhake'
     Copyright         = '(c) 2026 Deepesh Dhake. MIT License.'
-    Description       = 'A SQL Server reliability toolkit: backup recoverability, restore-chain validation, disaster-recovery drift detection, backup anomaly detection, and Query Store regression analysis. Built on dbatools.'
+    Description       = 'A SQL Server reliability toolkit: backup restore-chain checks with optional test restore and DBCC CHECKDB, Query Store regression analysis, and HTML recoverability reports. Built on dbatools.'
     PowerShellVersion = '5.1'
 
     # Compatible editions - Desktop (Windows PowerShell 5.1) and Core (PowerShell 7+).
