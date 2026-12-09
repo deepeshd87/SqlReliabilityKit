@@ -47,12 +47,18 @@ function Find-SqlQueryStoreRegression {
         Default: 1.5 (50% slower). A value of 2.0 flags only queries that doubled.
 
     .PARAMETER MinExecutionCount
-        Minimum number of executions in the current window for a query to be considered.
-        Filters out infrequently-run queries. Default: 20.
+        Minimum number of executions in the current window for a query to be considered
+        (inclusive: a query that ran exactly this many times is included). Filters out
+        infrequently-run queries. Default: 20.
+
+    .PARAMETER MinBaselineExecutionCount
+        Minimum number of executions in the baseline window for a query to be considered
+        (inclusive). A baseline built from only a few executions is not a reliable comparison,
+        so this filters those queries out. Default: 20.
 
     .PARAMETER MinTotalDurationMs
         Minimum total current duration (milliseconds, summed across executions) for a query
-        to be considered. Filters out queries that are individually slow but negligible to the
+        to be considered (inclusive). Filters out queries that are individually slow but negligible to the
         overall workload. Default: 100 (i.e. 100 ms = 100000 microseconds).
 
     .PARAMETER TrustServerCertificate
@@ -164,7 +170,7 @@ function Find-SqlQueryStoreRegression {
         # against a different unit would be nonsense, so we omit the clause entirely for those.
         # This keeps v1 unambiguous - the total-impact filter applies to Duration only.
         if ($m.TotalFloorColumn) {
-            $totalFloorClause = '  AND c.current_total_metric > @minTotalDurationUs'
+            $totalFloorClause = '  AND c.current_total_metric >= @minTotalDurationUs'
         } else {
             $totalFloorClause = ''
         }
@@ -257,8 +263,8 @@ JOIN baseline b
 LEFT JOIN new_plans np
     ON np.query_id = c.query_id
 WHERE c.current_metric        > b.baseline_metric * @SlowdownThreshold
-  AND c.current_exec_count    > @MinExecutionCount
-  AND b.baseline_exec_count   > @MinBaselineExecutionCount
+  AND c.current_exec_count    >= @MinExecutionCount
+  AND b.baseline_exec_count   >= @MinBaselineExecutionCount
 $totalFloorClause
 ORDER BY SlowdownFactor DESC;
 "@
