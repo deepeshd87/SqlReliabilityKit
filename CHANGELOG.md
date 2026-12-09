@@ -6,6 +6,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
 ### Added
 - `Test-SqlRestoreChain`: `-MaxLogGapMinutes` parameter. Reports a FULL/BULK_LOGGED database
   when no log backup has followed its most recent full backup within the given interval. (#5)
