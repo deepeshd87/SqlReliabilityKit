@@ -16,6 +16,10 @@ function Find-SqlQueryStoreRegression {
         force plans, change configuration, or modify any data.
 
         Requires Query Store to be enabled on the target database(s) (SQL Server 2016+).
+        Before analyzing, the command checks each database's Query Store state and warns when it
+        is not READ_WRITE: when Query Store is OFF or has switched to READ_ONLY (for example
+        after reaching its size limit), recent executions are not captured, so an empty result
+        does not mean there are no regressions.
 
     .PARAMETER SqlInstance
         The target SQL Server instance or instances.
@@ -61,6 +65,16 @@ function Find-SqlQueryStoreRegression {
         to be considered (inclusive). Filters out queries that are individually slow but negligible to the
         overall workload. Default: 100 (i.e. 100 ms = 100000 microseconds).
 
+    .PARAMETER GroupBy
+        How executions are grouped before comparing windows. 'QueryId' (default) compares each
+        Query Store query on its own. 'QueryHash' combines every query with the same
+        sys.query_store_query.query_hash - useful for ad-hoc or non-parameterized SQL, where the
+        same logical query is stored under many query_ids and a regression is spread so thin
+        that each one falls below the execution-count filters. With 'QueryHash', a plan change
+        is detected by query_plan_hash, the output has QueryHash and QueryCount (how many
+        query_ids were combined) in place of QueryId, and the filters apply to the combined
+        totals.
+
     .PARAMETER TrustServerCertificate
         Bypasses the certificate chain validation when connecting. Use this when the target
         instance presents a self-signed certificate (a common cause of "the certificate chain
@@ -80,6 +94,12 @@ function Find-SqlQueryStoreRegression {
         PS C:\> Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -SlowdownThreshold 2.0 -MinExecutionCount 50
 
         Only flags queries in Sales that at least doubled in duration and ran 50+ times.
+
+    .EXAMPLE
+        PS C:\> Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -GroupBy QueryHash
+
+        Finds regressions in Sales with ad-hoc queries that differ only in their literal values
+        combined into one result per query_hash.
 
     .EXAMPLE
         PS C:\> Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales |
@@ -129,6 +149,9 @@ function Find-SqlQueryStoreRegression {
         [ValidateRange(0, [long]::MaxValue)]
         [long]$MinTotalDurationMs = 100,
 
+        [ValidateSet('QueryId', 'QueryHash')]
+        [string]$GroupBy = 'QueryId',
+
         [switch]$TrustServerCertificate,
 
         # Attach a per-query wait-category breakdown (from sys.query_store_wait_stats) to each
@@ -175,12 +198,34 @@ function Find-SqlQueryStoreRegression {
             $totalFloorClause = ''
         }
 
+        # Grouping (#8). With QueryHash, queries that differ only in literals are combined, and
+        # plans are compared by query_plan_hash: each of those query_ids has its own plan_ids,
+        # so comparing plan_ids would report a "new plan" for every new literal.
+        if ($GroupBy -eq 'QueryHash') {
+            $groupKey  = 'q.query_hash'
+            $planKey   = 'p.query_plan_hash'
+            $keySelect = 'CONVERT(varchar(18), c.group_key, 1) AS QueryHash'
+        }
+        else {
+            $groupKey  = 'q.query_id'
+            $planKey   = 'rs.plan_id'
+            $keySelect = 'c.group_key AS QueryId'
+        }
+
         # DATEADD unit: 'day', 'hour', or 'minute' depending on WindowUnit.
         $dateUnit = switch ($WindowUnit) {
             'Hour'   { 'hour' }
             'Minute' { 'minute' }
             default  { 'day' }
         }
+
+        # Query Store state for the database (#6). readonly_reason is a bit mask.
+        $stateSql = @"
+SELECT actual_state_desc  AS ActualState,
+       desired_state_desc AS DesiredState,
+       readonly_reason    AS ReadOnlyReason
+FROM sys.database_query_store_options;
+"@
 
         # Parameterized T-SQL. Windows are computed server-side from the offsets.
         # Regression is measured at the QUERY level: each query's executions are aggregated
@@ -194,7 +239,7 @@ DECLARE @CurrentStart  datetimeoffset = @BaselineEnd;
 
 WITH baseline AS (
     SELECT
-        q.query_id,
+        $groupKey AS group_key,
         SUM(rs.$metricCol * rs.count_executions) * 1.0
             / NULLIF(SUM(rs.count_executions), 0) AS baseline_metric,
         SUM(rs.count_executions)                  AS baseline_exec_count
@@ -203,11 +248,12 @@ WITH baseline AS (
     JOIN sys.query_store_query q ON p.query_id  = q.query_id
     WHERE rs.last_execution_time >= @BaselineStart
       AND rs.last_execution_time <  @BaselineEnd
-    GROUP BY q.query_id
+    GROUP BY $groupKey
 ),
 current_perf AS (
     SELECT
-        q.query_id,
+        $groupKey AS group_key,
+        COUNT(DISTINCT q.query_id)                AS query_count,
         SUM(rs.$metricCol * rs.count_executions) * 1.0
             / NULLIF(SUM(rs.count_executions), 0) AS current_metric,
         SUM(rs.count_executions)                  AS current_exec_count,
@@ -216,11 +262,11 @@ current_perf AS (
     JOIN sys.query_store_plan  p ON rs.plan_id  = p.plan_id
     JOIN sys.query_store_query q ON p.query_id  = q.query_id
     WHERE rs.last_execution_time >= @CurrentStart
-    GROUP BY q.query_id
+    GROUP BY $groupKey
 ),
 -- Distinct plan_ids actually executed in each window.
 baseline_plans AS (
-    SELECT DISTINCT q.query_id, rs.plan_id
+    SELECT DISTINCT $groupKey AS group_key, $planKey AS plan_key
     FROM sys.query_store_runtime_stats rs
     JOIN sys.query_store_plan  p ON rs.plan_id  = p.plan_id
     JOIN sys.query_store_query q ON p.query_id  = q.query_id
@@ -228,7 +274,7 @@ baseline_plans AS (
       AND rs.last_execution_time <  @BaselineEnd
 ),
 current_plans AS (
-    SELECT DISTINCT q.query_id, rs.plan_id
+    SELECT DISTINCT $groupKey AS group_key, $planKey AS plan_key
     FROM sys.query_store_runtime_stats rs
     JOIN sys.query_store_plan  p ON rs.plan_id  = p.plan_id
     JOIN sys.query_store_query q ON p.query_id  = q.query_id
@@ -238,17 +284,18 @@ current_plans AS (
 -- Count-of-plans is not enough (a query may always run under several stable plans);
 -- what signals a change is a genuinely new plan appearing in the current window.
 new_plans AS (
-    SELECT cp.query_id, COUNT(*) AS new_plan_count
+    SELECT cp.group_key, COUNT(*) AS new_plan_count
     FROM current_plans cp
     WHERE NOT EXISTS (
         SELECT 1 FROM baseline_plans bp
-        WHERE bp.query_id = cp.query_id
-          AND bp.plan_id  = cp.plan_id
+        WHERE bp.group_key = cp.group_key
+          AND bp.plan_key  = cp.plan_key
     )
-    GROUP BY cp.query_id
+    GROUP BY cp.group_key
 )
 SELECT
-    c.query_id                                                    AS QueryId,
+    $keySelect,
+    c.query_count                                                 AS QueryCount,
     CAST(b.baseline_metric / $metricDiv AS DECIMAL(18,2))         AS Baseline$metricSuffix,
     CAST(c.current_metric  / $metricDiv AS DECIMAL(18,2))         AS Current$metricSuffix,
     CAST(c.current_metric * 1.0
@@ -259,9 +306,9 @@ SELECT
          THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END              AS PlanChanged
 FROM current_perf c
 JOIN baseline b
-    ON c.query_id = b.query_id
+    ON c.group_key = b.group_key
 LEFT JOIN new_plans np
-    ON np.query_id = c.query_id
+    ON np.group_key = c.group_key
 WHERE c.current_metric        > b.baseline_metric * @SlowdownThreshold
   AND c.current_exec_count    >= @MinExecutionCount
   AND b.baseline_exec_count   >= @MinBaselineExecutionCount
@@ -289,6 +336,19 @@ ORDER BY SlowdownFactor DESC;
 
             foreach ($db in $Database) {
                 Write-Verbose "Analyzing Query Store on [$instance].[$db]"
+
+                # Warn when Query Store is not capturing data, so an empty result is not read
+                # as "no regressions" (#6). Analysis still runs: the data it already holds can
+                # still be read.
+                try {
+                    $state = Invoke-DbaQuery -SqlInstance $server -Database $db -Query $stateSql -EnableException |
+                        Select-Object -First 1
+                    $stateWarning = Get-SrkQueryStoreStateWarning -State $state
+                    if ($stateWarning) { Write-Warning "[$instance].[$db]: $stateWarning" }
+                }
+                catch {
+                    Write-Warning "[$instance].[$db]: could not read the Query Store state ($($_.Exception.Message))."
+                }
 
                 $params = @{
                     SqlInstance = $server
@@ -322,13 +382,21 @@ ORDER BY SlowdownFactor DESC;
                 # $waitsByQuery maps query_id -> array of [category, wait_ms] for attaching below.
                 # -----------------------------------------------------------------------------
                 $waitsByQuery = @{}
+                $keyProp = if ($GroupBy -eq 'QueryHash') { 'QueryHash' } else { 'QueryId' }
                 if ($IncludeWaitStats -and $rows) {
                     # $server.VersionMajor: 13 = 2016, 14 = 2017, 15 = 2019, 16 = 2022.
                     if ($server.VersionMajor -lt 14) {
                         Write-Warning "[$instance].[$db]: -IncludeWaitStats requires SQL Server 2017+ (this is major version $($server.VersionMajor)). Returning regressions without wait breakdown."
                     }
+                    elseif (-not (@($rows | ForEach-Object { "$($_.$keyProp)" }) -match '^(\d+|0x[0-9A-Fa-f]+)$')) {
+                        Write-Warning "[$instance].[$db]: no valid query keys for the wait-stats query; returning regressions without wait breakdown."
+                    }
                     else {
-                        $queryIdList = ($rows | ForEach-Object { [int]$_.QueryId }) -join ','
+                        # Keys go into the query text (an IN list), so accept only integers or
+                        # hex hash literals.
+                        $keyList = (@($rows | ForEach-Object { "$($_.$keyProp)" } |
+                                Where-Object { $_ -match '^(\d+|0x[0-9A-Fa-f]+)$' }) -join ',')
+                        $waitKeySelect = if ($GroupBy -eq 'QueryHash') { "CONVERT(varchar(18), $groupKey, 1)" } else { $groupKey }
                         # wait_category_desc is provided by the DMV, so no manual enum mapping is
                         # needed. Sum per query+category over the current window; drop zero rows.
                         $waitSql = @"
@@ -337,7 +405,7 @@ DECLARE @CurrentStart datetimeoffset = DATEADD($dateUnit, -@CurrentOffset, SYSDA
 -- by joining the runtime-stats interval table and filtering on its start_time. total_query_wait_time_ms
 -- is the DMV's own total, so no manual avg * count arithmetic is needed.
 SELECT
-    q.query_id                                        AS QueryId,
+    $waitKeySelect AS GroupKey,
     ws.wait_category_desc                             AS WaitCategory,
     CAST(SUM(ws.total_query_wait_time_ms) AS DECIMAL(18,2)) AS TotalWaitMs
 FROM sys.query_store_wait_stats ws
@@ -345,10 +413,10 @@ JOIN sys.query_store_plan p ON ws.plan_id = p.plan_id
 JOIN sys.query_store_query q ON p.query_id = q.query_id
 JOIN sys.query_store_runtime_stats_interval rsi ON ws.runtime_stats_interval_id = rsi.runtime_stats_interval_id
 WHERE rsi.start_time >= @CurrentStart
-  AND q.query_id IN ($queryIdList)
-GROUP BY q.query_id, ws.wait_category_desc
+  AND $groupKey IN ($keyList)
+GROUP BY $groupKey, ws.wait_category_desc
 HAVING SUM(ws.total_query_wait_time_ms) > 0
-ORDER BY q.query_id, TotalWaitMs DESC;
+ORDER BY GroupKey, TotalWaitMs DESC;
 "@
                         $waitParams = @{
                             SqlInstance  = $server
@@ -360,7 +428,7 @@ ORDER BY q.query_id, TotalWaitMs DESC;
                         try {
                             $waitRows = Invoke-DbaQuery @waitParams
                             foreach ($wr in $waitRows) {
-                                $qid = [int]$wr.QueryId
+                                $qid = "$($wr.GroupKey)"
                                 if (-not $waitsByQuery.ContainsKey($qid)) { $waitsByQuery[$qid] = [System.Collections.Generic.List[object]]::new() }
                                 $waitsByQuery[$qid].Add([PSCustomObject]@{
                                     Category = $wr.WaitCategory
@@ -387,16 +455,23 @@ ORDER BY q.query_id, TotalWaitMs DESC;
                     $out = [ordered]@{
                         SqlInstance       = "$instance"
                         Database          = $db
-                        QueryId           = $row.QueryId
-                        Metric            = $Metric
-                        Unit              = $unit
-                        BaselineValue     = $row.$baselineProp
-                        CurrentValue      = $row.$currentProp
-                        SlowdownFactor    = $row.SlowdownFactor
-                        PlanChanged       = [bool]$row.PlanChanged
-                        BaselineExecCount = $row.BaselineExecCount
-                        CurrentExecCount  = $row.CurrentExecCount
                     }
+                    if ($GroupBy -eq 'QueryHash') {
+                        $out.QueryHash  = $row.QueryHash
+                        $out.QueryCount = $row.QueryCount
+                    }
+                    else {
+                        $out.QueryId = $row.QueryId
+                    }
+                    # Added one by one: "+" on two ordered dictionaries returns an unordered hashtable.
+                    $out.Metric            = $Metric
+                    $out.Unit              = $unit
+                    $out.BaselineValue     = $row.$baselineProp
+                    $out.CurrentValue      = $row.$currentProp
+                    $out.SlowdownFactor    = $row.SlowdownFactor
+                    $out.PlanChanged       = [bool]$row.PlanChanged
+                    $out.BaselineExecCount = $row.BaselineExecCount
+                    $out.CurrentExecCount  = $row.CurrentExecCount
 
                     # Backward compatibility: prior versions exposed BaselineDurationMs /
                     # CurrentDurationMs. Those names were duration-specific, so we keep emitting
@@ -413,8 +488,11 @@ ORDER BY q.query_id, TotalWaitMs DESC;
                     # recorded waits, or if wait-stats were skipped/failed). Only present when the
                     # switch is used, so default output shape is unchanged.
                     if ($IncludeWaitStats) {
-                        $qid = [int]$row.QueryId
-                        $out.WaitStats = if ($waitsByQuery.ContainsKey($qid)) { $waitsByQuery[$qid].ToArray() } else { @() }
+                        $qid = "$($row.$keyProp)"
+                        # Assigned directly: "$x = if (...) { @() }" would turn the empty array into $null.
+                        $waits = @()
+                        if ($waitsByQuery.ContainsKey($qid)) { $waits = $waitsByQuery[$qid].ToArray() }
+                        $out.WaitStats = $waits
                     }
 
                     [PSCustomObject]$out
