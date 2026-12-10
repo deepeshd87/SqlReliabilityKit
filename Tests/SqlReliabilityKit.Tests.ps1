@@ -58,7 +58,9 @@ Describe 'Find-SqlQueryStoreRegression' {
         (Get-Command Find-SqlQueryStoreRegression).Parameters['Database'].Attributes.Mandatory | Should -Contain $true
     }
     It 'defaults SlowdownThreshold to 1.5' {
-        (Get-Command Find-SqlQueryStoreRegression).Parameters['SlowdownThreshold'] | Should -Not -BeNullOrEmpty
+        $param = (Get-Command Find-SqlQueryStoreRegression).ScriptBlock.Ast.Body.ParamBlock.Parameters |
+            Where-Object { $_.Name.VariablePath.UserPath -eq 'SlowdownThreshold' }
+        $param.DefaultValue.SafeGetValue() | Should -Be 1.5
     }
     It 'has comment-based help with a synopsis' {
         (Get-Help Find-SqlQueryStoreRegression).Synopsis | Should -Not -BeNullOrEmpty

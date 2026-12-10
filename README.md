@@ -64,6 +64,14 @@ performance by execution count and filters out low-frequency, low-impact noise, 
 regressions surface. By default it compares average duration, but `-Metric` lets you detect
 regressions in CPU time or logical reads instead.
 
+For ad-hoc or non-parameterized workloads, where the same logical query is stored under many
+`query_id`s, `-GroupBy QueryHash` combines them by `query_hash` so a regression spread across
+them is not filtered out (plan changes are then detected by `query_plan_hash`).
+
+Before analyzing, it checks each database's Query Store state and warns when it is not
+`READ_WRITE` (for example OFF, or READ_ONLY after reaching its size limit), so an empty
+result is not mistaken for "no regressions".
+
 Read-only: it reads Query Store DMVs and returns objects. It does not force plans or change
 configuration.
 
@@ -77,6 +85,9 @@ Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -SlowdownThresho
 # Detect regressions by CPU time or logical reads instead of duration
 Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -Metric CpuTime
 Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -Metric LogicalReads
+
+# Combine ad-hoc queries that differ only in literal values
+Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales -GroupBy QueryHash
 
 # Ten worst regressions by factor
 Find-SqlQueryStoreRegression -SqlInstance sql01 -Database Sales |
@@ -123,8 +134,14 @@ even when you run the command from a machine in another time zone. Logical mode 
 recent full, and each log backup must start exactly where the previous one ended, so a
 missing log backup is reported along with the point the database can still be restored to.
 Copy-only backups are ignored, and history follows the database through renames but not
-into a dropped-and-recreated database. It does not check that the backup files still exist,
-and on Availability Group databases it only sees backups taken on the instance it queries.
+into a dropped-and-recreated database. On Availability Group databases it only sees backups
+taken on the instance it queries.
+
+Add `-VerifyFiles` to also check that the backup files the chain needs still exist (as the SQL
+Server service account sees them, via dbatools `Test-DbaPath`), so a chain whose files were
+removed by a cleanup job is not reported as healthy. A missing file moves `LastRestorable`
+back to the last point that can still be restored. Only disk backups can be checked; URL,
+tape and virtual-device backups are reported as not checked in the `BackupFiles` column.
 
 With `-Physical`, it proves recoverability directly: it restores the chain to a temporary
 test database, runs `DBCC CHECKDB`, reports pass/fail with duration, and drops the test copy.
@@ -140,6 +157,9 @@ Test-SqlRestoreChain -SqlInstance sql01 -MaxRpoHours 4
 
 # Flag FULL/BULK_LOGGED databases with no log backup within 30 minutes after their last full
 Test-SqlRestoreChain -SqlInstance sql01 -MaxLogGapMinutes 30
+
+# Also confirm the backup files still exist
+Test-SqlRestoreChain -SqlInstance sql01 -VerifyFiles
 
 # Prove it: actually restore Sales to a test DB and run DBCC CHECKDB
 Test-SqlRestoreChain -SqlInstance sql01 -Database Sales -Physical

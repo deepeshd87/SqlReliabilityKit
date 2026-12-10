@@ -61,6 +61,17 @@ function Test-SqlRestoreChain {
         not reported. Default: 0 (no threshold - a database is still restorable to its most
         recent full, so this situation alone is not reported).
 
+    .PARAMETER VerifyFiles
+        Also checks that the backup files the restore chain needs still exist, so a chain whose
+        files were removed by a cleanup job is not reported as healthy. Files are checked from
+        the SQL Server service account's point of view (dbatools Test-DbaPath), using the paths
+        recorded in msdb.dbo.backupmediafamily. A file that was moved or copied elsewhere and
+        removed from that path counts as missing. Only disk backups can be checked; URL, tape
+        and virtual-device backups (for example third-party backup tools) are reported as not
+        checked. The BackupFiles output column shows the result: Verified, PartlyVerified,
+        NotChecked or Missing. When a file is missing, LastRestorable and the RPO gap are set
+        to the last point that can still be restored.
+
     .PARAMETER Physical
         Actually restore the chain to a temporary test database and run DBCC CHECKDB to
         prove recoverability. Without this switch, only a logical (msdb) check is performed.
@@ -98,6 +109,11 @@ function Test-SqlRestoreChain {
         minutes after its most recent FULL backup.
 
     .EXAMPLE
+        PS C:\> Test-SqlRestoreChain -SqlInstance sql01 -VerifyFiles
+
+        Also confirms that every backup file the restore chain needs still exists.
+
+    .EXAMPLE
         PS C:\> Test-SqlRestoreChain -SqlInstance sql01 -Database Sales -Physical
 
         Actually restores the Sales chain to a temporary database, runs DBCC CHECKDB, reports
@@ -130,6 +146,8 @@ function Test-SqlRestoreChain {
 
         [ValidateRange(0, 1440000)]
         [int]$MaxLogGapMinutes = 0,
+
+        [switch]$VerifyFiles,
 
         [switch]$Physical,
 
@@ -184,6 +202,7 @@ function Test-SqlRestoreChain {
 ),
 hist AS (
     SELECT db.name AS db_name,
+           bs.backup_set_id,
            bs.type,
            bs.backup_finish_date,
            bs.first_lsn,
@@ -215,6 +234,7 @@ SELECT
     (SELECT MAX(l.backup_finish_date)
      FROM hist l
      WHERE l.db_name = db.name AND l.type = 'L') AS LastLogEver,
+    h.backup_set_id                             AS BackupSetId,
     h.type                                      AS BackupType,
     h.backup_finish_date                        AS FinishDate,
     CAST(h.first_lsn AS varchar(32))            AS FirstLsn,
@@ -228,6 +248,19 @@ LEFT JOIN hist h
        ON h.db_name = db.name
       AND h.last_lsn >= base.full_first_lsn
 ORDER BY db.name, h.first_lsn, h.backup_finish_date;
+"@
+
+        # Backup files (one row per file; striped backups have several families, mirrored
+        # backups several copies of each family). The backup_set_id list is built from integers.
+        $mediaSqlTemplate = @"
+SELECT bs.backup_set_id            AS BackupSetId,
+       bmf.family_sequence_number  AS FamilySequence,
+       bmf.mirror                  AS Mirror,
+       bmf.device_type             AS DeviceType,
+       bmf.physical_device_name    AS PhysicalPath
+FROM msdb.dbo.backupset bs
+JOIN msdb.dbo.backupmediafamily bmf ON bmf.media_set_id = bs.media_set_id
+WHERE bs.backup_set_id IN ({0});
 "@
     }
 
@@ -293,6 +326,67 @@ ORDER BY db.name, h.first_lsn, h.backup_finish_date;
                 $issues = [System.Collections.Generic.List[string]]::new()
                 foreach ($issue in @($chain.Issues)) { if ($issue) { $issues.Add($issue) } }
 
+                # Optional: do the chain's backup files still exist? (#2)
+                $backupFiles = $null
+                $chainBackups = @($chain.ChainBackups | Where-Object { $_ })
+                if ($VerifyFiles -and $chainBackups.Count -gt 0) {
+                    try {
+                        $ids = @($chainBackups | ForEach-Object { [long]$_.BackupSetId })
+                        $mediaParams = @{
+                            SqlInstance     = $server
+                            Query           = ($mediaSqlTemplate -f ($ids -join ','))
+                            As              = 'PSObject'
+                            EnableException = $true
+                        }
+                        $mediaRows = @(Invoke-DbaQuery @mediaParams)
+
+                        $diskPaths = @($mediaRows |
+                                Where-Object { [int]$_.DeviceType -in @(2, 102) -and "$($_.PhysicalPath)" } |
+                                ForEach-Object { "$($_.PhysicalPath)" } | Select-Object -Unique)
+                        $pathExists = @{}
+                        if ($diskPaths.Count -gt 0) {
+                            # Test-DbaPath returns a plain boolean for a single path and
+                            # objects (FilePath, FileExists) for several.
+                            foreach ($pathResult in @(Test-DbaPath -SqlInstance $server -Path $diskPaths -EnableException)) {
+                                if ($pathResult -is [bool]) {
+                                    if ($diskPaths.Count -eq 1) { $pathExists[$diskPaths[0]] = $pathResult }
+                                }
+                                else {
+                                    $pathExists["$($pathResult.FilePath)"] = [bool]$pathResult.FileExists
+                                }
+                            }
+                        }
+
+                        $fileStatus = Get-SrkBackupFileStatus -ChainBackup $chainBackups -MediaFile $mediaRows -PathExists $pathExists
+                        $backupFiles = $fileStatus.Status
+
+                        if ($fileStatus.FirstMissingIndex -ge 0) {
+                            $missingBackup = $fileStatus.FirstMissing
+                            $kind = switch ("$($missingBackup.BackupType)") { 'D' { 'FULL' } 'I' { 'DIFFERENTIAL' } default { 'LOG' } }
+                            $fileList = @($fileStatus.MissingFiles)
+                            $shown = ($fileList | Select-Object -First 3) -join ', '
+                            if ($fileList.Count -gt 3) { $shown += " and $($fileList.Count - 3) more" }
+
+                            if ($fileStatus.FirstMissingIndex -eq 0) {
+                                $lastRestorable = $null
+                                $issues.Add("Backup files are missing: $shown. The FULL backup (finished $($missingBackup.FinishDate)) cannot be restored, so this chain cannot be restored at all.")
+                            }
+                            elseif ($kind -eq 'DIFFERENTIAL') {
+                                $lastRestorable = $chainBackups[0].FinishDate -as [datetime]
+                                $issues.Add("Backup files are missing: $shown. The DIFFERENTIAL backup (finished $($missingBackup.FinishDate)) cannot be restored, so the database can only be restored to the FULL backup ($lastRestorable). LOG backups taken between the FULL and the DIFFERENTIAL might bridge the gap; this check does not follow that path.")
+                            }
+                            else {
+                                $lastRestorable = $chainBackups[$fileStatus.FirstMissingIndex - 1].FinishDate -as [datetime]
+                                $issues.Add("Backup files are missing: $shown. The $kind backup (finished $($missingBackup.FinishDate)) cannot be restored, so the database can only be restored to $lastRestorable.")
+                            }
+                        }
+                    }
+                    catch {
+                        $backupFiles = 'Error'
+                        $issues.Add("Could not verify backup files: $($_.Exception.Message)")
+                    }
+                }
+
                 # 3. RPO gap.
                 $rpoHours = $null
                 if ($lastRestorable) {
@@ -352,6 +446,7 @@ ORDER BY db.name, h.first_lsn, h.backup_finish_date;
                     PhysicalRestore = $physicalResult
                     DbccResult      = $dbccResult
                     PhysicalSeconds = $physicalSeconds
+                    BackupFiles     = $backupFiles
                     Issues          = $issues.ToArray()
                 }
             }

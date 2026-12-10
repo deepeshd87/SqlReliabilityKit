@@ -14,8 +14,9 @@ function Resolve-SrkRestoreChain {
            before the base's last_lsn and end after it; each following LOG backup must start
            exactly where the previous one ended (first_lsn = previous last_lsn).
 
-        It returns the last point the chain can be restored to and any problems found. It does
-        not check that backup files still exist.
+        It returns the last point the chain can be restored to, the backups that make up that
+        chain in restore order (ChainBackups), and any problems found. It does not check that
+        backup files still exist; Test-SqlRestoreChain -VerifyFiles does that using ChainBackups.
     #>
     [CmdletBinding()]
     [OutputType([PSCustomObject])]
@@ -52,6 +53,7 @@ function Resolve-SrkRestoreChain {
         LastDiff       = $null
         LastLog        = ($LastLogEver -as [datetime])
         LastRestorable = $null
+        ChainBackups   = @()
         Issues         = $null
     }
 
@@ -64,6 +66,9 @@ function Resolve-SrkRestoreChain {
         $result.Issues = $issues.ToArray()
         return [PSCustomObject]$result
     }
+
+    # The backups a restore to LastRestorable would use, in restore order.
+    $chainBackups = [System.Collections.Generic.List[object]]::new()
 
     $full           = $fulls[0]
     $fullFinish     = $full.FinishDate -as [datetime]
@@ -85,7 +90,9 @@ function Resolve-SrkRestoreChain {
 
     $base     = $full
     $baseKind = 'FULL'
+    $chainBackups.Add($full)
     if ($diff) {
+        $chainBackups.Add($diff)
         $base     = $diff
         $baseKind = 'DIFFERENTIAL'
         $result.LastDiff = $diff.FinishDate -as [datetime]
@@ -143,10 +150,12 @@ function Resolve-SrkRestoreChain {
                 $previousFinish = $log.FinishDate -as [datetime]
                 $previousKind   = 'LOG'
                 $result.LastRestorable = $previousFinish
+                $chainBackups.Add($log)
             }
         }
     }
 
+    $result.ChainBackups = $chainBackups.ToArray()
     $result.Issues = $issues.ToArray()
     [PSCustomObject]$result
 }
