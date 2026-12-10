@@ -6,6 +6,18 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `Test-SqlRestoreChain`: `-VerifyFiles` switch. Checks that the backup files the restore
+  chain needs still exist (striped and mirrored backups supported) and moves
+  `LastRestorable` back when one is missing. New `BackupFiles` output column. (#2)
+- `Find-SqlQueryStoreRegression`: warns when Query Store is not `READ_WRITE` (OFF,
+  READ_ONLY with the reason, or ERROR), so an empty result is not read as "no regressions". (#6)
+- `Find-SqlQueryStoreRegression`: `-GroupBy QueryId|QueryHash`. `QueryHash` combines queries
+  that differ only in literal values and detects plan changes by `query_plan_hash`. (#8)
+- Behavioral tests for metric selection and unit conversion, the slowdown threshold, and
+  wait statistics on SQL Server 2016; the `SlowdownThreshold` default is now actually
+  asserted. (#10)
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
