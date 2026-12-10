@@ -4,7 +4,7 @@
 
 A free, open-source (MIT) PowerShell module for SQL Server **reliability engineering** — backup recoverability, restore-chain validation, and Query Store regression analysis, with disaster-recovery drift detection and backup anomaly detection planned. Built on top of [dbatools](https://dbatools.io).
 
-> Status: early / active development (v0.9.0). Feedback and issues welcome.
+> Status: early / active development (v0.10.0). Feedback and issues welcome.
 
 ## Why this module
 
