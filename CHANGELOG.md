@@ -6,6 +6,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
 ### Added
 - `Test-SqlRestoreChain`: `-VerifyFiles` switch. Checks that the backup files the restore
   chain needs still exist (striped and mirrored backups supported) and moves
@@ -17,6 +19,16 @@ project uses [Semantic Versioning](https://semver.org/).
 - Behavioral tests for metric selection and unit conversion, the slowdown threshold, and
   wait statistics on SQL Server 2016; the `SlowdownThreshold` default is now actually
   asserted. (#10)
+
+### Fixed
+- `Find-SqlQueryStoreRegression -IncludeWaitStats`: `WaitStats` is now an empty list, not
+  `$null`, for a query with no recorded waits (and on SQL Server 2016, where wait statistics
+  are skipped).
+
+### Known issues
+- `Test-SqlRestoreChain` (logical mode) only sees backups taken on the instance it queries,
+  so on Availability Group databases whose backups run on another replica it can report
+  false positives (#3).
 
 ## [0.9.0] - 2026-12-09
 
